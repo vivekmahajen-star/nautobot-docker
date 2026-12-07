@@ -1,0 +1,112 @@
+# Nautobot + PostgreSQL + Redis
+# Usage: cp .env.example .env && ./scripts/gen-secrets.sh && docker compose up -d
+
+x-nautobot-common: &nautobot-common
+  image: "networktocode/nautobot:${NAUTOBOT_VERSION:-3.1}"
+  env_file: .env
+  environment:
+    NAUTOBOT_DB_HOST: postgres
+    NAUTOBOT_REDIS_HOST: redis
+  volumes:
+    - nautobot_media:/opt/nautobot/media
+    # Uncomment to use your own config instead of the image's env-driven default:
+    # - ./config/nautobot_config.py:/opt/nautobot/nautobot_config.py:ro
+  restart: unless-stopped
+  networks: [backend]
+
+services:
+  postgres:
+    image: "postgres:${POSTGRES_VERSION:-17}-alpine"
+    environment:
+      POSTGRES_DB: ${NAUTOBOT_DB_NAME}
+      POSTGRES_USER: ${NAUTOBOT_DB_USER}
+      POSTGRES_PASSWORD: ${NAUTOBOT_DB_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    networks: [backend]
+
+  redis:
+    image: "redis:${REDIS_VERSION:-7}-alpine"
+    command: ["sh", "-c", "redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    environment:
+      REDIS_PASSWORD: ${NAUTOBOT_REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    networks: [backend]
+
+  # One-off: a new media volume is owned by root, but Nautobot runs as
+  # the "nautobot" user. This hands the volume over before Nautobot starts.
+  media_permissions:
+    image: "networktocode/nautobot:${NAUTOBOT_VERSION:-3.1}"
+    user: root
+    entrypoint: ["sh", "-c", "chown -R nautobot /opt/nautobot/media"]
+    volumes:
+      - nautobot_media:/opt/nautobot/media
+    restart: "no"
+    networks: [backend]
+
+  # Web/UI + API. On first start it runs database migrations and
+  # creates the superuser from .env, so it can take a few minutes.
+  nautobot:
+    <<: *nautobot-common
+    ports:
+      - "${NAUTOBOT_HTTP_PORT:-8080}:8080"
+    depends_on:
+      media_permissions:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent http://localhost:8080/health/ || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10m
+    networks: [backend, frontend]
+
+  # Runs Jobs, Git syncs and other background tasks.
+  celery_worker:
+    <<: *nautobot-common
+    entrypoint: ["sh", "-c", "nautobot-server celery worker --loglevel $${NAUTOBOT_LOG_LEVEL:-INFO} --events"]
+    depends_on:
+      nautobot:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "nautobot-server celery inspect ping --destination celery@$$HOSTNAME"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 60s
+
+  # Triggers scheduled Jobs.
+  celery_beat:
+    <<: *nautobot-common
+    entrypoint: ["sh", "-c", "nautobot-server celery beat --loglevel $${NAUTOBOT_LOG_LEVEL:-INFO}"]
+    depends_on:
+      nautobot:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+
+volumes:
+  postgres_data:
+  redis_data:
+  nautobot_media:
+
+networks:
+  backend:
+  frontend:
